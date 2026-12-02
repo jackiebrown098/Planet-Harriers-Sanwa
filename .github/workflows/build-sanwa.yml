@@ -41,6 +41,36 @@ jobs:
               if (magnitude(q->rx,q->ry) > magnitude(p->rx,p->ry)) { p->rx=q->rx; p->ry=q->ry; }
           }
           static SHORT flip_axis(SHORT v) { return v == -32768 ? 32767 : -v; }
+          /* Sanwa-only tuning, read once from the executable directory. */
+          static float sanwa_sensitivity=1.0f, sanwa_deadzone=0.08f, sanwa_curve=2.0f;
+          static float sanwa_setting(const char *path,const char *key,const char *def,float lo,float hi) {
+              char buf[64], *end;
+              GetPrivateProfileStringA("Sanwa",key,def,buf,sizeof buf,path);
+              float v=strtof(buf,&end);
+              if(end==buf || *end || !isfinite(v)) v=strtof(def,NULL);
+              return v<lo?lo:v>hi?hi:v;
+          }
+          static void sanwa_load(void) {
+              char path[MAX_PATH];
+              DWORD n=GetModuleFileNameA(NULL,path,sizeof path);
+              if(!n || n>=sizeof path) return;
+              char *slash=strrchr(path,'\\');
+              if(!slash || (size_t)(slash-path)+sizeof("\\sanwa.ini")>sizeof path) return;
+              strcpy(slash+1,"sanwa.ini");
+              sanwa_sensitivity=sanwa_setting(path,"Sensitivity","1.00",0.1f,2.0f);
+              sanwa_deadzone=sanwa_setting(path,"Deadzone","0.08",0.0f,0.5f);
+              sanwa_curve=sanwa_setting(path,"ResponseCurve","2.00",0.5f,4.0f);
+          }
+          static SHORT sanwa_axis(SHORT v) {
+              float f=v/32767.0f, a=fabsf(f);
+              if(a>1.0f) a=1.0f;
+              if(a<=sanwa_deadzone) return 0;
+              a=powf((a-sanwa_deadzone)/(1.0f-sanwa_deadzone),sanwa_curve)*sanwa_sensitivity;
+              if(a>1.0f) a=1.0f;
+              /* Encode through the original engine's 15 percent deadzone. */
+              a=0.15f+0.85f*a;
+              return (SHORT)lroundf((f<0?-a:a)*32767.0f);
+          }
           static int pad_read(XPad *p) {
               memset(p,0,sizeof *p);
               if (g_set.pad_mode == 0) return 0;
@@ -48,6 +78,7 @@ jobs:
                   xtried = 1;
                   const char *dll[] = {"xinput1_4.dll","xinput1_3.dll","xinput9_1_0.dll"};
                   for (int i=0;i<3 && !xget;i++) { HMODULE m=LoadLibraryA(dll[i]); if(m) xget=(XGetState)(void*)GetProcAddress(m,"XInputGetState"); }
+                  sanwa_load();
                   SDL_SetMainReady();
                   SDL_SetHint(SDL_HINT_JOYSTICK_RAWINPUT,"0");
                   SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI,"0");
@@ -77,6 +108,10 @@ jobs:
                   q.ly=flip_axis(SDL_GameControllerGetAxis(c,SDL_CONTROLLER_AXIS_LEFTY));
                   q.rx=SDL_GameControllerGetAxis(c,SDL_CONTROLLER_AXIS_RIGHTX);
                   q.ry=flip_axis(SDL_GameControllerGetAxis(c,SDL_CONTROLLER_AXIS_RIGHTY));
+                  if(SDL_GameControllerGetVendor(c)==0x11c0 && SDL_GameControllerGetProduct(c)==0x5044) {
+                      q.lx=sanwa_axis(q.lx); q.ly=sanwa_axis(q.ly);
+                      q.rx=sanwa_axis(q.rx); q.ry=sanwa_axis(q.ry);
+                  }
                   int lt=SDL_GameControllerGetAxis(c,SDL_CONTROLLER_AXIS_TRIGGERLEFT),rt=SDL_GameControllerGetAxis(c,SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
                   q.lt=lt>0?lt*255/32767:0; q.rt=rt>0?rt*255/32767:0;
                   merge_pad(p,&q); found=1;
@@ -99,8 +134,9 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/package"
           cp win64/PlanetHarriers-Recomp.exe "$GITHUB_WORKSPACE/package/"
           cp "$SDL_ROOT/bin/SDL2.dll" "$GITHUB_WORKSPACE/package/"
+          printf '[Sanwa]\nSensitivity=1.00\nDeadzone=0.08\nResponseCurve=2.00\n' > "$GITHUB_WORKSPACE/package/sanwa.ini"
       - uses: actions/upload-artifact@v4
         with:
-          name: Planet-Harriers-Sanwa-Windows
+          name: Planet-Harriers-Sanwa-V2-Windows
           path: package/
           if-no-files-found: error
