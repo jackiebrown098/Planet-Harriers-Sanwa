@@ -1,0 +1,106 @@
+name: Build Planet Harriers Sanwa
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Fetch original source
+        run: |
+          git clone https://github.com/PocketLucho/Planet-Harriers---Recompilation.git source
+          git -C source checkout 0676c2daa5bc8052cb2bcb0a3f121710f8ea9fc3
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y curl xz-utils
+          bash source/third_party/fetch_deps.sh
+          curl -fL https://github.com/mstorsjo/llvm-mingw/releases/download/20251007/llvm-mingw-20251007-ucrt-ubuntu-22.04-x86_64.tar.xz -o /tmp/toolchain.tar.xz
+          mkdir -p "$RUNNER_TEMP/llvm-mingw"
+          tar -xJf /tmp/toolchain.tar.xz -C "$RUNNER_TEMP/llvm-mingw" --strip-components=1
+          curl -fL https://github.com/libsdl-org/SDL/releases/download/release-2.30.0/SDL2-devel-2.30.0-mingw.tar.gz -o /tmp/sdl.tar.gz
+          mkdir -p "$RUNNER_TEMP/sdl"
+          tar -xzf /tmp/sdl.tar.gz -C "$RUNNER_TEMP/sdl" --strip-components=1
+      - name: Patch Windows controller input
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('source/emu/main_win32.c')
+          s = p.read_text()
+          s = s.replace('#include <mmsystem.h>', '#include <mmsystem.h>\n#define SDL_MAIN_HANDLED\n#include <SDL.h>', 1)
+          start = s.index('static int pad_read(XPad *p) {')
+          end = s.index('static float axis(', start)
+          s = s[:start] + r'''
+          static SDL_GameController *pads[64];
+          static int sdl_ready;
+          static int magnitude(SHORT x, SHORT y) { return abs((int)x) + abs((int)y); }
+          static void merge_pad(XPad *p, const XPad *q) {
+              p->buttons |= q->buttons;
+              if (q->lt > p->lt) p->lt = q->lt;
+              if (q->rt > p->rt) p->rt = q->rt;
+              if (magnitude(q->lx,q->ly) > magnitude(p->lx,p->ly)) { p->lx=q->lx; p->ly=q->ly; }
+              if (magnitude(q->rx,q->ry) > magnitude(p->rx,p->ry)) { p->rx=q->rx; p->ry=q->ry; }
+          }
+          static SHORT flip_axis(SHORT v) { return v == -32768 ? 32767 : -v; }
+          static int pad_read(XPad *p) {
+              memset(p,0,sizeof *p);
+              if (g_set.pad_mode == 0) return 0;
+              if (!xtried) {
+                  xtried = 1;
+                  const char *dll[] = {"xinput1_4.dll","xinput1_3.dll","xinput9_1_0.dll"};
+                  for (int i=0;i<3 && !xget;i++) { HMODULE m=LoadLibraryA(dll[i]); if(m) xget=(XGetState)(void*)GetProcAddress(m,"XInputGetState"); }
+                  SDL_SetMainReady();
+                  SDL_SetHint(SDL_HINT_JOYSTICK_RAWINPUT,"0");
+                  SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI,"0");
+                  SDL_SetHint("SDL_JOYSTICK_DIRECTINPUT","1");
+                  SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS,"1");
+                  sdl_ready = SDL_Init(SDL_INIT_GAMECONTROLLER)==0;
+                  if(sdl_ready) SDL_GameControllerAddMapping("0300440dc01100004450000000000000,Sanwa Online Grip,a:b0,b:b1,x:b3,y:b4,back:b12,guide:b13,start:b14,leftstick:b10,rightstick:b11,leftshoulder:b6,rightshoulder:b8,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,leftx:a0,lefty:a1,rightx:a2,righty:a3,lefttrigger:b7,righttrigger:b9,platform:Windows,");
+              }
+              int found=0;
+              if(xget) for(DWORD i=0;i<4;i++){ XState s; if(xget(i,&s)==0){ merge_pad(p,&s.pad); found=1; } }
+              if(!sdl_ready) return found;
+              SDL_PumpEvents(); SDL_GameControllerUpdate();
+              for(int k=0;k<64;k++) if(pads[k] && !SDL_GameControllerGetAttached(pads[k])) { SDL_GameControllerClose(pads[k]); pads[k]=NULL; }
+              for(int i=0;i<SDL_NumJoysticks();i++) {
+                  if(!SDL_IsGameController(i)) continue;
+                  SDL_JoystickID id=SDL_JoystickGetDeviceInstanceID(i);
+                  int slot=-1, exists=0;
+                  for(int k=0;k<64;k++){ if(!pads[k] && slot<0) slot=k; if(pads[k] && SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pads[k]))==id) exists=1; }
+                  if(!exists && slot>=0) pads[slot]=SDL_GameControllerOpen(i);
+              }
+              const SDL_GameControllerButton b[]={SDL_CONTROLLER_BUTTON_DPAD_UP,SDL_CONTROLLER_BUTTON_DPAD_DOWN,SDL_CONTROLLER_BUTTON_DPAD_LEFT,SDL_CONTROLLER_BUTTON_DPAD_RIGHT,SDL_CONTROLLER_BUTTON_START,SDL_CONTROLLER_BUTTON_BACK,SDL_CONTROLLER_BUTTON_LEFTSTICK,SDL_CONTROLLER_BUTTON_RIGHTSTICK,SDL_CONTROLLER_BUTTON_LEFTSHOULDER,SDL_CONTROLLER_BUTTON_RIGHTSHOULDER,SDL_CONTROLLER_BUTTON_A,SDL_CONTROLLER_BUTTON_B,SDL_CONTROLLER_BUTTON_X,SDL_CONTROLLER_BUTTON_Y};
+              const WORD masks[]={1,2,4,8,0x10,0x20,0x40,0x80,0x100,0x200,0x1000,0x2000,0x4000,0x8000};
+              for(int k=0;k<64;k++) if(pads[k]) {
+                  SDL_GameController *c=pads[k]; XPad q={0};
+                  for(int j=0;j<14;j++) if(SDL_GameControllerGetButton(c,b[j])) q.buttons |= masks[j];
+                  q.lx=SDL_GameControllerGetAxis(c,SDL_CONTROLLER_AXIS_LEFTX);
+                  q.ly=flip_axis(SDL_GameControllerGetAxis(c,SDL_CONTROLLER_AXIS_LEFTY));
+                  q.rx=SDL_GameControllerGetAxis(c,SDL_CONTROLLER_AXIS_RIGHTX);
+                  q.ry=flip_axis(SDL_GameControllerGetAxis(c,SDL_CONTROLLER_AXIS_RIGHTY));
+                  int lt=SDL_GameControllerGetAxis(c,SDL_CONTROLLER_AXIS_TRIGGERLEFT),rt=SDL_GameControllerGetAxis(c,SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
+                  q.lt=lt>0?lt*255/32767:0; q.rt=rt>0?rt*255/32767:0;
+                  merge_pad(p,&q); found=1;
+              }
+              return found;
+          }
+          ''' + s[end:]
+          p.write_text(s.replace('pad_read(&p) ? "XInput" : 0','pad_read(&p) ? "XInput / SDL2" : 0'))
+          p=Path('source/emu/build_win.sh'); s=p.read_text()
+          s=s.replace('CFLAGS="-O2','CFLAGS="-I$SDL_ROOT/include/SDL2 -O2')
+          s=s.replace('-lwinmm -static','-lwinmm -static "$SDL_ROOT/lib/libSDL2.dll.a"')
+          p.write_text(s)
+          PY
+      - name: Compile Windows executable
+        working-directory: source/emu
+        run: |
+          export TC="$RUNNER_TEMP/llvm-mingw"
+          export SDL_ROOT="$RUNNER_TEMP/sdl/x86_64-w64-mingw32"
+          bash build_win.sh
+          mkdir -p "$GITHUB_WORKSPACE/package"
+          cp win64/PlanetHarriers-Recomp.exe "$GITHUB_WORKSPACE/package/"
+          cp "$SDL_ROOT/bin/SDL2.dll" "$GITHUB_WORKSPACE/package/"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Planet-Harriers-Sanwa-Windows
+          path: package/
+          if-no-files-found: error
